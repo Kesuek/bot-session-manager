@@ -1,0 +1,2 @@
+# Run artifacts are not repo content
+.hermes/agent-runs/

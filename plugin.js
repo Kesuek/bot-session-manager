@@ -717,8 +717,8 @@ function WidgetBlock({ selection, nowMs }) {
             jsx('span', { className: 'bsm-idText', title: idLabel, children: idLabel }),
             jsx(CopyButton, { text: idLabel, appearance: 'inline', title: 'copy session id', stopPropagation: true })
           ] }) }),
-      jsx(Field, { label: 'Start', children: startMs ? jsx('span', { title: fmtDateTime(startMs), children: fmtDateTime(startMs) }) : DASH }),
-      jsx(Field, { label: 'Last activity', children: lastMs ? jsx('span', { title: fmtDateTime(lastMs), children: relativeTime(lastMs, nowMs) }) : DASH }),
+      jsx(Field, { label: 'Start', children: startMs ? jsx('span', { title: fmtDateTime.format(startMs), children: fmtDateTime.format(startMs) }) : DASH }),
+      jsx(Field, { label: 'Last activity', children: lastMs ? jsx('span', { title: fmtDateTime.format(lastMs), children: relativeTime(lastMs, nowMs) }) : DASH }),
       jsx(Field, { label: 'Kanban', children: (boardSlug && !isRoom)
         ? jsx('a', { className: 'bsm-link', href: '#/kanban', title: kanbanTitle, onClick: ev => { ev.preventDefault(); haptic('tap'); host.navigate('/kanban') }, children: boardSlug })
         : jsx('span', { className: 'bsm-dim', title: kanbanTitle, children: DASH }) }),
@@ -861,7 +861,7 @@ function SessionRowView({ row, selected, onSelect, subRoster, onToggleChildren }
         jsxs('div', { className: 'bsm-rowSub', children: [
           row.botProfile ? jsx('span', { className: 'bsm-chip', children: row.botProfile }) : null,
           row.source && row.kind !== 'bot' ? jsx('span', { className: 'bsm-chip-bare', children: row.source }) : null,
-          row.lastActive ? jsx('span', { children: relativeTime(toMs(row.lastActive) || Date.now()) }) : (row.startedAt ? fmtDateTime(toMs(row.startedAt)) : ''),
+          row.lastActive ? jsx('span', { children: relativeTime(toMs(row.lastActive) || Date.now()) }) : (row.startedAt ? fmtDateTime.format(toMs(row.startedAt)) : ''),
           row.compressed ? jsx('span', { className: 'bsm-chip bsm-chip-dim', title: 'compressed lineage (R4′, project-scoped)', children: 'compressed' }) : null,
           row.archived ? jsx('span', { className: 'bsm-chip bsm-chip-dim', title: 'archived (R4′, project-scoped)', children: 'archived' }) : null
         ] })

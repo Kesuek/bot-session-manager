@@ -1,12 +1,10 @@
 /**
- * bot-session-manager — Hermes desktop plugin, PHASE 1 (read-only).
- *
- * FROZEN data contracts: docs/design/design.md v1.1 (2026-12-06, adjudicated
- * t_a6ca7670) §2 (RPC map R1..R10), §3 (row model / groups), §4 (widget).
+ * bot-session-manager — Hermes desktop plugin. PHASE 1 (read-only) + PHASE 2
+ * (actions) per FROZEN design v1.1 (2026-12-06, adjudicated t_a6ca7670):
+ * §2 (RPC map R1..R10), §3 (row model / groups), §4 (widget), §5 (A1..A4).
  * Import surface: @hermes/plugin-sdk + react/jsx-runtime only (disk door).
  *
  * Phase 1 rules baked in here:
- *  - Read-only. No action buttons wired; Phase-2 contracts stay in design §5.
  *  - No plugin.yaml / no backend (two-door contract, adjudication P1-5).
  *  - Fail-loud: a failed or transport-gated feed renders a hint, never a
  *    "nothing exists" blank (design §0; P1-2 for the stored leg).
@@ -19,6 +17,30 @@
  *  - Kanban link is link-only: card counts are DEFERRED (D-07/P1-5) — the
  *    link text is the resolved board_slug; null board_slug renders `—` and
  *    never navigates blind (P2-8).
+ *
+ * Phase 2 rules (§5, FROZEN):
+ *  - A2 rotation = the canonical mint flow, verbatim: fail-closed title probe
+ *    `session.list { title, include_hidden }` FIRST (a probe failure never
+ *    mints, never forks), then `session.create { title, hidden: true,
+ *    parent_session_id, idempotency_key }` with the `profile` param routing
+ *    host-scoped through the bot's authority (requestForBot semantics, one
+ *    warm-up-window retry — P2-5). Confirm dialog names the current
+ *    generation id + the new title; on success R1/R3 invalidate, the new
+ *    chat opens, and the old generation stays rendered in Bot-Chats marked
+ *    "superseded" (never archived by this action). TOCTOU honest note: the
+ *    guard is snapshot-checked at click; between check and create the chat
+ *    can open a turn — the mint flow is turn-safe, so no extra fence.
+ *  - A3 archive = `session.archive { session_id, archived, profile? }`
+ *    lineage-wide; every Bot-Chat-lane row keeps the affordance DISABLED
+ *    with the exact reason (rotate instead; P1-3 title retirement); topic
+ *    dialogs document the un-hide side effect; un-archive stays available.
+ *  - A4 member invite/remove: no member-update RPC exists (D-08) — the
+ *    affordances render disabled with the exact FROZEN reason, feature-
+ *    detected via `groups.capabilities.methods`; a future advertised method
+ *    is named honestly, never fired (params must be re-verified first).
+ *  - Info chip: the "session.info unavailable" chip only renders when ALL
+ *    widget sources deliver empty fields (infoQ + picker/projRow + roster);
+ *    filled fallbacks keep unavailable fields quietly at `—` (no chip).
  */
 
 import {
@@ -30,6 +52,7 @@ import {
   useQuery,
   Badge,
   CopyButton,
+  ConfirmDialog,
   DisclosureCaret,
   ErrorState,
   StatusDot,
@@ -66,6 +89,21 @@ const $showWorkers = atom(false) // Workers group visibility, persisted (D-05)
 const $selected = atom(null) // selected row id (widget target)
 const $expanded = atom({}) // parent row id -> children expanded
 const $groupsOpen = atom({}) // group id -> expanded (bots/topics/rooms/workers)
+const $pending = atom(null) // pending confirm action (A2/A3 dialogs; a selection clears it — A1 polish)
+const $superseded = atom({}) // profile label -> [old-generation ids, newest first] (A2 rail 3 bookkeeping)
+
+/* Phase-2 action contracts (design §5, FROZEN reason texts — verbatim). */
+const ROTATE_PROBE_LIMIT = 200 // PROFILE_SESSION_LIST_LIMIT of the mint flow (canonical-chat.ts)
+const WARMUP_RETRY_MS = 2500 // P2-5: exactly ONE retry through the warm-up window
+const CANONICAL_TITLE_FALLBACK = 'Bot Chat' // store constant (persistence CANONICAL_BOT_CHAT_TITLE, titles.py)
+const A2_MIDTURN_REASON =
+  'chat is mid-turn / waiting on you — rotation would kill a turn' // A2 rail 1, verbatim (served subset, P1-6)
+const A3_LANE_REASON =
+  'canonical lane: rotate instead — archive is lineage-wide and would retire the lane\u2019s canonical title and un-hide the lineage' // A3 rule 1, verbatim
+const A3_MIDTURN_REASON = 'mid-turn / waiting' // A3 guards, verbatim
+const A4_ROSTER_REASON =
+  'roster change not supported on this gateway build (roster is seated at room creation; disband + re-create required)' // A4, verbatim
+const CROSS_CONN_OPEN_REASON = 'cross-connection open not supported yet' // A1 guard, D-09 dependency
 
 /* Feature-detect cache, per (gateway, verb) for the pane session (P2-11):
  * a gateway change rotates the connection id, which rotates the key. */
@@ -222,6 +260,28 @@ export async function fetchSubagentRoster() {
   return { sessions: asArray(res && res.sessions) }
 }
 
+/** R8-companion — `groups.capabilities` (A4 feature-detect): the `methods`
+ * list answers whether a member-update method exists at all (D-08: none
+ * does today, so the answer is cached per connection and degrades to the
+ * disabled state per §2: absent-shape errors mark the verb, permission
+ * errors rethrow fail-loud). */
+export async function fetchGroupCapabilities() {
+  const conn = connScope()
+  if (isVerbAbsent(conn, 'groups.capabilities')) {
+    return { methods: [], unavailable: true }
+  }
+  try {
+    const res = await host.request('groups.capabilities', {})
+    return { methods: asArray(res && res.methods), unavailable: false }
+  } catch (err) {
+    if (isAbsentError(err)) {
+      markAbsent(conn, 'groups.capabilities')
+      return { methods: [], unavailable: true }
+    }
+    throw err
+  }
+}
+
 /** R7 — hosted rooms, most recently changed first (disbanded hidden via abs). */
 export async function fetchRooms() {
   const res = await host.request('groups.list', { limit: 50 })
@@ -311,6 +371,101 @@ export function workerActiveAt(bot, now) {
   return Boolean(ts && nowS - ts < WORKER_ACTIVE_WINDOW_S)
 }
 
+/* ── Phase-2 action helpers (design §5, FROZEN) ───────────────────────────── */
+
+/** Is the row's served R2 status mid-turn? Served subset only (P1-6):
+ * idle | starting | waiting | working — no `streaming` value exists. */
+export function isMidTurnStatus(status) {
+  return status === 'working' || status === 'starting' || status === 'waiting'
+}
+
+/** A2 rail 1 — rotation disabled reason for the bot's current canonical chat. */
+export function rotateGuard(chatStatus) {
+  if (isMidTurnStatus(chatStatus)) return A2_MIDTURN_REASON
+  return null
+}
+
+/** A3 affordance per session row: label + disabled reason (null = allowed).
+ * The lane-level disable (Bot-Chat rows) is decided by the caller: the
+ * affordance stays rendered disabled with the verbatim lane reason. */
+export function archiveGuard({ chatStatus, archived } = {}) {
+  const label = archived ? 'Unarchive' : 'Archive'
+  if (isMidTurnStatus(chatStatus)) return { label, disabled: true, reason: A3_MIDTURN_REASON }
+  return { label, disabled: false, reason: null }
+}
+
+/** A4 — the disabled reason for room member invite/remove affordances.
+ * FROZEN: no member-update method exists today (D-08); when a future gateway
+ * advertises one via `groups.capabilities.methods` it is named honestly and
+ * still not fired (method names + params must be re-verified at wiring time).
+ * The spec's capability gate additionally blocks on active/retryable work
+ * (R8 driver_status: working|running|pending_actions|member_activity). */
+export function memberChangeReason({ methods, driverStatus } = {}) {
+  const advertised = asArray(methods).find(m => /member/i.test(String(m)))
+  let reason = advertised
+    ? `${A4_ROSTER_REASON} [advertised method \u201C${String(advertised)}\u201D exists but is not wired — params need re-verification before any call]`
+    : A4_ROSTER_REASON
+  const ds = driverStatus || {}
+  const active =
+    Boolean(ds.working) || Boolean(ds.running) ||
+    asArray(ds.pending_actions).length > 0 || asArray(ds.member_activity).length > 0
+  if (active) {
+    const detail = ds.blocked
+      ? 'blocked'
+      : asArray(ds.pending_actions).length
+        ? 'pending actions'
+        : asArray(ds.member_activity).length
+          ? 'member activity'
+          : ds.working ? 'working' : 'running'
+    reason += ` \u2014 room has active/retryable work (${detail})`
+  }
+  return reason
+}
+
+/** A2 mechanics — classify a session.create reply against the known current
+ * generation id. `minted` true when a NEW generation came back (stored id of
+ * the freshly staged row, or a lazy row whose only id is a new runtime id);
+ * `adopted` true when the gateway resolved the titled create to the CURRENT
+ * chat (anti-fork: the live title holder stays — gateways skip deliberately
+ * archived holders instead, so no fork exists in either branch). Pure. */
+export function classifyCreateReply(reply, currentGenId) {
+  const cur = String(currentGenId || '')
+  const stored = String((reply && reply.stored_session_id) || '')
+  const runtime = String((reply && reply.session_id) || '')
+  if (stored && stored !== cur) return { minted: true, adopted: false, newId: stored, runtime }
+  if (!stored && runtime && runtime !== cur) return { minted: true, adopted: false, newId: null, runtime }
+  return { minted: false, adopted: true, newId: null, runtime: runtime || stored }
+}
+
+/** A2 rail 3 — superseded bookkeeping: profile label -> [old generations,
+ * newest first] (cap 8 per bot: lane rotations of a lane itself are rare;
+ * the cap keeps ctx.storage honest). Returns a NEW map (pure). */
+export function addSuperseded(byProfile, profileLabel, oldGenId) {
+  const key = String(profileLabel || '')
+  const id = String(oldGenId || '')
+  if (!key || !id) return byProfile
+  const prev = asArray(byProfile && byProfile[key]).map(String).filter(x => x !== id)
+  return Object.assign({}, byProfile, { [key]: [id, ...prev].slice(0, 8) })
+}
+
+/** The id-set every superseded old generation is keyed under (pure). */
+export function supersededIdSet(byProfile) {
+  const set = new Set()
+  for (const list of Object.values(byProfile || {})) asArray(list).forEach(id => set.add(String(id)))
+  return set
+}
+
+/** §5 info-chip polish: the "session.info unavailable" chip renders ONLY
+ * when ALL widget sources deliver empty fields (infoQ + picker/projRow +
+ * Roster) — the three fields the widget could have filled from them. With
+ * any filled fallback field the chip stays away and the unavailable fields
+ * render quietly at `—`. Pure. */
+export function infoUnavailableChipWanted(fields) {
+  if (!fields) return false
+  return fields.botLabel === DASH && fields.start == null && fields.lastActive == null
+}
+
+
 /** Collect R4′ ProjectTreeSession rows out of a projects.tree node list.
  * Rows are keyed by BOTH the tip (resolved_id) and the root id so widget
  * lookups can walk the same tip-first precedence as everywhere else. */
@@ -375,13 +530,26 @@ function projectRowFor(projectRows, id) {
  *  roster      = R3 { profiles }
  *  subRoster   = R6 companion { sessions }
  */
-export function buildSessionRows({ live, active, stored, projectStored, roster, subRoster }) {
+export function buildSessionRows({ live, active, stored, projectStored, roster, subRoster, superseded }) {
   const now = Date.now() / 1000
   const liveRows = asArray(live && live.sessions)
   const actRows = asArray(active && active.sessions)
   const storedRows = asArray(stored && stored.sessions)
   const projRows = Array.isArray(projectStored) ? projectStored : []
   const profiles = asArray(roster && (roster.profiles || roster.items) || roster)
+
+  // A2 rail 3: ids retired by the rotation flow are shelved back into the
+  // Bot-Chats group, marked superseded (their lane, not a topic). The map is
+  // a profile-label -> ids[] store (addSuperseded); ids match tip-first.
+  const supSet = supersededIdSet(superseded)
+  const supProfileLabel = id => {
+    const key = String(id || '')
+    if (!key || !supSet.has(key)) return null
+    for (const [label, ids] of Object.entries(superseded || {})) {
+      if (asArray(ids).map(String).includes(key)) return label
+    }
+    return null
+  }
 
   // R2 lookup, keyed tip-first.
   const actById = new Map()
@@ -428,12 +596,41 @@ export function buildSessionRows({ live, active, stored, projectStored, roster, 
         lastActive: canon.last_active ?? (act ? act.last_active ?? null : null),
         messageCount: Number(canon.message_count || 0),
         badge,
+        chatStatus: act ? act.status : null, // A2/A3 guard state (served subset, P1-6)
         workerActive: workerActiveAt(p, now),
         hidden: true,
         locations: [],
         projectHint: null
       })
     )
+  }
+
+  // A2 rail 3: superseded old generations render back into the Bot-Chats
+  // group (marked superseded, never archived by the rotation action). Rows
+  // matched by id OR tip-first id; deduped in supRows across both feeds.
+  const supRows = new Map()
+  const shelveSuperseded = (id, r, tip) => {
+    const key = String(id)
+    if (!key || supRows.has(key)) return
+    const actKey = String(tip ?? key)
+    const act = actById.get(actKey)
+    supRows.set(key, makeRow('bot', {
+      id: key,
+      tipId: tip ? String(tip) : undefined,
+      title: (r && (r.title || r.root_title)) || key,
+      subtitle: 'superseded generation',
+      source: String((r && r.source) || 'bot'),
+      botProfile: supProfileLabel(key) || key,
+      startedAt: (r && r.started_at) ?? null,
+      lastActive: (r && (r.last_active ?? r.last_active_at)) ?? null,
+      messageCount: Number((r && r.message_count) || 0),
+      badge: badgeStatusOf(act && act.status),
+      chatStatus: (act && act.status) || null, // guard state like every bot row
+      hidden: true,
+      superseded: true, // lane member: archive stays disabled with the lane reason
+      locations: [],
+      projectHint: null
+    }))
   }
 
   const childCountFor = row => {
@@ -452,6 +649,12 @@ export function buildSessionRows({ live, active, stored, projectStored, roster, 
     if (!id) continue
     const tip = String(r.resolved_id ?? r.id ?? id)
     if (botIds.has(tip) || botIds.has(id)) continue // hidden Bot-Chat lives in its own group (D-03)
+    if (supSet.has(tip) || supSet.has(id)) { // A2 rail 3 — superseded lane member
+      shelveSuperseded(supSet.has(tip) ? tip : id, r, tip)
+      pickerRows.set(tip, r)
+      pickerRows.set(id, r)
+      continue
+    }
     pickerRows.set(tip, r)
     pickerRows.set(id, r)
     const loc = []
@@ -464,6 +667,7 @@ export function buildSessionRows({ live, active, stored, projectStored, roster, 
       lastActive: (actById.get(tip) && actById.get(tip).last_active) || null,
       messageCount: Number(r.message_count || 0),
       badge: badgeStatusOf(actById.get(tip) && actById.get(tip).status),
+      chatStatus: (actById.get(tip) && actById.get(tip).status) || null, // A3 guard state
       childCount: 0,
       locations: loc,
       projectHint: projRow ? projRow.project : null
@@ -485,6 +689,12 @@ export function buildSessionRows({ live, active, stored, projectStored, roster, 
     if (!id) continue
     const tip = String(r.resolved_id ?? id)
     if (botIds.has(tip) || botIds.has(id)) continue
+    if (supSet.has(tip) || supSet.has(id)) { // A2 rail 3 — superseded old gen, closed/cold
+      shelveSuperseded(supSet.has(tip) ? tip : id, r, tip)
+      pickerRows.set(tip, r)
+      pickerRows.set(id, r)
+      continue
+    }
     const projRow = projectRowFor(projRows, tip) || projectRowFor(projRows, id)
     const kind = r.source === 'cron' ? 'worker' : 'topic'
     const seenLive = pickerRows.get(tip) || pickerRows.get(id)
@@ -496,6 +706,7 @@ export function buildSessionRows({ live, active, stored, projectStored, roster, 
       lastActive: r.last_active_at ?? null,
       messageCount: Number(r.message_count || 0),
       badge: badgeStatusOf(actById.get(tip) && actById.get(tip).status),
+      chatStatus: (actById.get(tip) && actById.get(tip).status) || null, // A3 guard state
       archived: Boolean(projRow && projRow.archived),
       compressed: Boolean(projRow && projRow.compressed),
       childCount: 0,
@@ -542,6 +753,10 @@ export function buildSessionRows({ live, active, stored, projectStored, roster, 
     row.archivedProject = pr.project
     topicRows.push(row)
   }
+
+  // A2 rail 3 flush: the superseded rows joined botRows last (current lane
+  // heads stay first, the default sort still orders inside the group).
+  for (const sup of supRows.values()) botRows.push(sup)
 
   return {
     botRows,
@@ -707,7 +922,7 @@ function WidgetBlock({ selection, nowMs }) {
   return jsxs('div', { className: 'bsm-widget', children: [
     jsx('div', { className: 'bsm-widgetHead', children: [
       jsxs('span', { className: 'bsm-widgetTitle', title: row.title || row.id, children: [row.kind === 'room' ? '📌 ' : (row.kind === 'bot' ? '🤖 ' : '🗂 '), row.title || row.id] }),
-      jsx(BadgeFor, { badge: fields.kind === 'room' ? null : row.badge, blocked: !!(fields.roomState && fields.roomState.blocked) })
+      jsx(BadgeFor, { badge: fields.kind === 'room' ? null : row.badge, blocked: !!(fields.roomState && fields.roomState.blocked) }, 'badge')
     ] }),
     jsxs('div', { className: 'bsm-grid', children: [
       jsx(Field, { label: 'Bot(s)', children: jsx('span', { title: fields.botLabel, children: fields.botLabel }) }),
@@ -758,6 +973,107 @@ function WidgetBlock({ selection, nowMs }) {
       (fields.members || []).length > 8 ? jsx('span', { className: 'bsm-dim', children: `+${fields.members.length - 8}` }) : null
     ] }) : null
   ] })
+}
+
+/* ── Phase-2 confirm dialogs (A2/A3 — the dialog element renders BEFORE any
+ * action fires; onConfirm throws surface inline via ConfirmDialog and keep
+ * the dialog open, so an honest refusal never silently closes). ───────────── */
+export function ActionDialogHost({ pending }) {
+  if (!pending || !pending.kind) return null
+  const rotate = pending.kind === 'rotate'
+  const unarchive = !rotate && pending.archived === false
+  const close = () => $pending.set(null)
+  const title = rotate
+    ? `New session for ${pending.botLabel || pending.profile}`
+    : unarchive ? `Unarchive "${pending.title || pending.id}"` : `Archive "${pending.title || pending.id}"?`
+  const details = rotate
+    ? jsxs(Fragment, { children: [
+        jsxs('div', { className: 'bsm-dialogRow', children: [
+          'Current generation: ',
+          jsx('span', { className: 'bsm-idText', children: String(pending.currentGenId || pending.id) })
+        ] }, 'dr-id'),
+        jsxs('div', { className: 'bsm-dialogRow', children: [
+          'New title: ',
+          jsx('span', { className: 'bsm-idText', children: `\u201C${String(pending.title)}\u201D` })
+        ] }, 'dr-title'),
+        jsx('div', { className: 'bsm-dialogNote', children:
+          'Mints a new generation of this bot\u2019s canonical lane: fail-closed title probe first (session.list { title, include_hidden }), then the titled hidden create (parent = the current generation, idempotency key, one warm-up retry). ' +
+          'The old generation stays reachable and is marked superseded — nothing is archived or deleted.' }, 'dr-note1'),
+        jsx('div', { className: 'bsm-dialogNote', children:
+          'If the gateway resolves the titled create to the current chat (a live lane head still holds the title), the rotation refuses honestly and nothing changes.' }, 'dr-note2')
+      ] })
+    : jsxs(Fragment, { children: [
+        jsxs('div', { className: 'bsm-dialogRow', children: [
+          'Session: ',
+          jsx('span', { className: 'bsm-idText', children: String(pending.id) })
+        ] }, 'dr-id'),
+        unarchive
+          ? jsx('div', { className: 'bsm-dialogNote', children:
+              'archived: false — lineage-wide; the archived lineage re-appears. Available for archived rows; cold stored rows are legal targets.' }, 'dr-note')
+          : jsx('div', { className: 'bsm-dialogNote', children:
+              'session.archive is LINEAGE-WIDE (soft-hide; messages kept). If this lineage contains a canonically-titled Bot-Chat row, the SAME write retires that title and un-hides the whole lineage (P1-3) — documented side effect of archiving a topic session.' }, 'dr-note')
+      ] })
+  return jsx(ConfirmDialog, {
+    open: true,
+    onClose: close,
+    destructive: rotate ? false : !unarchive,
+    onConfirm: rotate ? () => runRotation(pending) : () => runArchive(pending),
+    title,
+    confirmLabel: rotate ? 'Mint new generation' : (unarchive ? 'Unarchive' : 'Archive'),
+    children: details
+  }, `bsm-dialog-${pending.id}-${pending.kind}`)
+}
+
+/** A2/A3 action buttons for one session row. Bot-lane rows keep the archive
+ * affordance rendered DISABLED with the verbatim lane reason (A3 rule 1 —
+ * rotation replaces it); the rotate affordance appears on the CURRENT lane
+ * head only. Topic/worker rows gate on the served R2 status; an already
+ * archived row (R4′ flag) shows Unarchive. Pure rendering — the two
+ * handlers own the flow. */
+function RowActions({ row, onRotate, onArchive, rotateAbsent, archiveAbsent }) {
+  const acts = []
+  if (row.kind === 'bot') {
+    if (!row.superseded) {
+      const rotReason = rotateActionReason(rotateAbsent, row)
+      acts.push(jsx('button', {
+        type: 'button',
+        className: 'bsm-act',
+        disabled: Boolean(rotReason),
+        title: rotReason || `mint a new generation of ${row.botProfile || 'this bot'}\u2019s canonical lane (lane rotation, the /new mechanic)`,
+        onClick: ev => { ev.stopPropagation(); onRotate(row) },
+        children: '\u23ED New session'
+      }, `${ID}-rot-${row.id}`))
+    }
+    acts.push(jsx('button', {
+      type: 'button',
+      className: 'bsm-act',
+      disabled: true, // A3 rule 1, verbatim — on EVERY row of a bot-chat lane
+      title: A3_LANE_REASON + (row.superseded ? ' (superseded generation of the lane)' : ''),
+      children: 'Archive'
+    }, `${ID}-barch-${row.id}`))
+  } else if (row.kind === 'topic' || row.kind === 'worker') {
+    const guard = archiveGuard({ chatStatus: row.chatStatus, archived: row.archived })
+    const reason = archiveAbsent
+      ? 'session.archive not supported on this gateway (update needed)'
+      : guard.reason
+    acts.push(jsx('button', {
+      type: 'button',
+      className: 'bsm-act',
+      disabled: archiveAbsent || guard.disabled,
+      title: reason || (row.archived
+        ? 'un-archive (archived: false) — lineage-wide; stays available'
+        : 'archive this session (lineage-wide soft-hide; side effect documented in the dialog)'),
+      onClick: ev => { ev.stopPropagation(); onArchive(row) },
+      children: guard.label
+    }, `${ID}-arch-${row.id}`))
+  }
+  return jsx('span', { className: 'bsm-acts', children: acts }, `${ID}-acts-${row.id}`)
+}
+/* The rotate button's reason: absence of the mint-flow shape outranks the
+ * mid-turn freeze (the freeze text stays for an unabsent gateway only). */
+function rotateActionReason(rotateAbsent, row) {
+  if (rotateAbsent) return 'rotation not supported on this gateway (update needed) — never mints without a successful title probe'
+  return rotateGuard(row.chatStatus)
 }
 
 /* ── Group + row components ────────────────────────────────────────────────── */
@@ -822,14 +1138,21 @@ function ChildrenList({ parentId, parentProfile }) {
   }) })
 }
 
-function SessionRowView({ row, selected, onSelect, subRoster, onToggleChildren }) {
+function SessionRowView({ row, selected, onSelect, subRoster, onToggleChildren, onRotate, onArchive, rotateAbsent, archiveAbsent, chipOpen }) {
   const id = row.id
   const openable = row.kind !== 'room'
   const open = () => {
     if (!openable) return
+    // A1 guard tip-first (P1-4): the compressed lineage's tip is the openable
+    // stored session, never the root. A row from a foreign connection (this
+    // build's roster never produces one) stays disabled with the A1 reason.
+    if (row.connId && row.connId !== connScope()) {
+      if (host.notify) host.notify({ kind: 'info', message: CROSS_CONN_OPEN_REASON })
+      return
+    }
     haptic('tap')
     const profile = row.botProfile || undefined
-    host.openSession(id, profile ? { profile } : undefined).catch(err => host.notifyError(err, 'Open failed'))
+    host.openSession(row.tipId || id, profile ? { profile } : undefined).catch(err => host.notifyError(err, 'Open failed'))
   }
   const counts = subRoster && subRoster.get(String(row.id))
   // children:n chips belong to TOPIC rows only (design §3: children render
@@ -841,7 +1164,7 @@ function SessionRowView({ row, selected, onSelect, subRoster, onToggleChildren }
     className: cn('bsm-row', selected && 'on', row.hidden && 'hidden-chat', row.archived && 'archived'),
     role: 'button',
     tabIndex: 0,
-    title: openable ? 'click selects · double-click / Enter opens' : 'click selects (rooms open via the Bots pane — out of Phase-1 scope)',
+    title: openable ? 'click selects · double-click / Enter opens · buttons stop the click' : 'click selects (rooms open via the Bots pane — out of Phase-1 scope)',
     onClick: () => onSelect(row),
     onDoubleClick: openable ? open : undefined,
     onKeyDown: ev => {
@@ -860,6 +1183,7 @@ function SessionRowView({ row, selected, onSelect, subRoster, onToggleChildren }
         ] }),
         jsxs('div', { className: 'bsm-rowSub', children: [
           row.botProfile ? jsx('span', { className: 'bsm-chip', children: row.botProfile }) : null,
+          row.superseded ? jsx('span', { className: 'bsm-chip bsm-chip-dim', title: 'old generation of the canonical lane (A2 rail: never archived by the rotation)', children: 'superseded' }) : null,
           row.source && row.kind !== 'bot' ? jsx('span', { className: 'bsm-chip-bare', children: row.source }) : null,
           row.lastActive ? jsx('span', { children: relativeTime(toMs(row.lastActive) || Date.now()) }) : (row.startedAt ? fmtDateTime.format(toMs(row.startedAt)) : ''),
           row.compressed ? jsx('span', { className: 'bsm-chip bsm-chip-dim', title: 'compressed lineage (R4′, project-scoped)', children: 'compressed' }) : null,
@@ -868,11 +1192,14 @@ function SessionRowView({ row, selected, onSelect, subRoster, onToggleChildren }
       ] }),
       chipCount > 0 ? jsx('button', {
         type: 'button',
-        className: cn('bsm-childChip', childrenOpenMap && 'on'),
+        className: cn('bsm-childChip', chipOpen && 'on'),
         title: 'live children (subagents + background processes) — expand/collapse',
         onClick: ev => { ev.stopPropagation(); onToggleChildren(row.id) },
         children: `↳ ${chipCount}`
       }) : null,
+      onRotate && onArchive
+        ? jsx(RowActions, { row, onRotate, onArchive, rotateAbsent, archiveAbsent }, `${ID}-ra-${id}`)
+        : null,
       jsx(BadgeFor, { badge: row.badge, blocked: false })
     ]
   }, `${ID}-r-${id}`)
@@ -953,6 +1280,172 @@ function saveStorage(key, val) {
   }
 }
 
+/* ── Phase-2 action flows (design §5) ─────────────────────────────────────── */
+
+/** P2-5 routing: probe + create carry the `profile` param and route
+ * host-scoped through the bot's authority (hermes-bots requestForBot
+ * semantics, routing.ts) — the probe never runs as an anonymous call over
+ * the viewer's own connection. Cross-connection routes stay D-09-deferred:
+ * this plugin's roster is active-gateway-scoped, and a row from a foreign
+ * connection never reaches this path (its open affordance is disabled with
+ * the A1 reason). */
+function botRouteRequest(profileName, verb, params) {
+  const next = Object.assign({}, params)
+  if (profileName) next.profile = String(profileName)
+  return host.request(verb, next)
+}
+
+const ROTATE_SHAPE_REFUSED = 'rotation not supported on this gateway (update needed) — never mints without a successful title probe'
+
+/** A2 — Neue Session je Bot (lane rotation, the /new mechanic). Runs ONLY on
+ * confirm. Fail-closed throughout:
+ *  1. title probe `session.list { title, include_hidden }` — the SAME
+ *     resolver `session.resume title=` uses (gateway session_controls), so a
+ *     live canonical chat answers here instead of being re-minted, and a
+ *     deliberately archived holder is skipped (the store's own release path);
+ *     a probe FAILURE never mints (one retry through the warm-up window,
+ *     P2-5, same idempotency intent — no duplicate row);
+ *  2. `session.create { title, hidden, parent_session_id, idempotency_key }`
+ *     — the store owns the title-collision refusal and the release-on-retire
+ *     flow; the plugin never archives to free the name.
+ * TOCTOU honest note (design §5): the guard was snapshot-checked at click;
+ * between check and create the chat can open a turn — the mint flow does not
+ * touch the running conversation, so no extra fence is added. */
+async function runRotation(pending) {
+  const { profile, title, currentGenId, botLabel, idempotencyKey } = pending
+  const conn = connScope()
+  if (isVerbAbsent(conn, 'session.list.title')) throw new Error(ROTATE_SHAPE_REFUSED)
+  const probeParams = { title: String(title), include_hidden: true, limit: ROTATE_PROBE_LIMIT }
+  let probe
+  try {
+    probe = await botRouteRequest(profile, 'session.list', probeParams)
+  } catch (err) {
+    if (isAbsentError(err)) {
+      markAbsent(conn, 'session.list.title')
+      throw new Error(ROTATE_SHAPE_REFUSED)
+    }
+    // P2-5: the first RPC cold-spawns the bot's backend and can lose that
+    // race — exactly ONE retry inside the warm-up window, then fail-closed.
+    await new Promise(resolve => setTimeout(resolve, WARMUP_RETRY_MS))
+    try {
+      probe = await botRouteRequest(profile, 'session.list', probeParams)
+    } catch (err2) {
+      throw new Error(
+        `rotation probe failed after warm-up retry — never mints (fail-closed): ` +
+        String((err2 && err2.message) || err2).slice(0, 160)
+      )
+    }
+  }
+  // Probe SUCCESS is the only gate that passes; the reply (if any) names the
+  // current titled holder — information, never a fork trigger.
+  void probe
+  if (isVerbAbsent(conn, 'session.create.titled')) throw new Error(ROTATE_SHAPE_REFUSED)
+  let reply
+  try {
+    reply = await botRouteRequest(profile, 'session.create', {
+      title: String(title),
+      hidden: true,
+      parent_session_id: String(currentGenId),
+      idempotency_key: String(idempotencyKey)
+    })
+  } catch (err) {
+    if (isAbsentError(err)) {
+      markAbsent(conn, 'session.create.titled')
+      throw new Error(ROTATE_SHAPE_REFUSED)
+    }
+    if (/already in use/i.test(String((err && err.message) || err))) {
+      // Title-collision refusal, verbatim mechanic: the holder keeps the name.
+      throw new Error(
+        `rotation refused — title still held: ${String((err && err.message) || err).slice(0, 160)} ` +
+        `(nothing minted, nothing archived)`
+      )
+    }
+    throw err
+  }
+  const cls = classifyCreateReply(reply, currentGenId)
+  if (!cls.minted) {
+    // Gateway ADOPTED the current titled generation (anti-fork resolver):
+    // the lane did not rotate. Honest no-op — a live lane head holds the
+    // title, and this action never archives it to free it (A3 rail).
+    throw new Error(
+      `no rotation happened — this gateway resolved the titled create to the CURRENT chat ` +
+      `(${cls.runtime || currentGenId}); a live lane head still holds the title ` +
+      `("${String(title)}"), and rotation never archives it (A3). Nothing was minted or changed.`
+    )
+  }
+  let newId = cls.newId
+  if (!newId && cls.runtime) {
+    // Lazy row: the titled create already wrote the title server-side
+    // (title_new_session inside _create) — the re-probe finds the new row
+    // (the findCreatedRow mirror of the mint flow).
+    await new Promise(resolve => setTimeout(resolve, WARMUP_RETRY_MS))
+    const again = await botRouteRequest(profile, 'session.list', probeParams)
+    const ids = asArray(again && again.sessions).map(row => tipIdOf(row)).filter(Boolean)
+    newId = ids.find(id => id !== String(currentGenId)) || null
+    if (!newId) {
+      throw new Error(
+        'gateway minted a lazy row with no stored id and the title re-probe found none — ' +
+        'not guessing (fail-closed); the row stays untitled until a prompt persists it'
+      )
+    }
+  }
+  // Rail 3: invalidate R1/R3 (+R2/stored), open the new chat, and keep the
+  // old generation rendered in Bot-Chats marked superseded (never archived).
+  const next = addSuperseded($superseded.get(), botLabel || profile, currentGenId)
+  $superseded.set(next)
+  saveStorage('superseded', next)
+  queryClient.invalidateQueries({ queryKey: [ID, 'live'] })
+  queryClient.invalidateQueries({ queryKey: [ID, 'roster'] })
+  queryClient.invalidateQueries({ queryKey: [ID, 'active'] })
+  queryClient.invalidateQueries({ queryKey: [ID, 'stored'] })
+  $pending.set(null)
+  host.openSession(newId, profile ? { profile } : undefined)
+    .catch(err => host.notifyError(err, `New generation ${newId} is minted; the open failed`))
+  if (host.notify) {
+    host.notify({
+      kind: 'success',
+      message: `New generation ${newId} minted for ${botLabel || profile} — ` +
+        `${currentGenId} stays reachable (superseded, never archived)`
+    })
+  }
+  haptic('tap')
+}
+
+/** A3 — lineage-wide archive / un-archive (`session.archive`, soft-hide,
+ * messages kept). Cold stored rows are legal targets (session_mutations read
+ * gating); a permission error is never masked as absence (§2 rule). */
+async function runArchive(pending) {
+  const conn = connScope()
+  const params = { session_id: String(pending.id), archived: pending.archived !== false }
+  if (pending.profile) params.profile = String(pending.profile)
+  let res
+  try {
+    res = await host.request('session.archive', params)
+  } catch (err) {
+    if (isAbsentError(err)) {
+      markAbsent(conn, 'session.archive')
+      throw new Error('session.archive not supported on this gateway (update needed)')
+    }
+    throw err
+  }
+  void res // { archived, session_key } as served
+  queryClient.invalidateQueries({ queryKey: [ID, 'live'] })
+  queryClient.invalidateQueries({ queryKey: [ID, 'stored'] })
+  queryClient.invalidateQueries({ queryKey: [ID, 'tree'] })
+  queryClient.invalidateQueries({ queryKey: [ID, 'active'] })
+  $pending.set(null)
+  haptic('tap')
+  if (host.notify) {
+    host.notify({
+      kind: 'success',
+      message: pending.archived === false
+        ? `Unarchived "${pending.title || pending.id}" (lineage-wide; the archived lineage re-appears)`
+        : `Archived "${pending.title || pending.id}" — lineage-wide soft-hide; a lineage holding ` +
+          `the canonical title is un-hidden by the same write (P1-3)`
+    })
+  }
+}
+
 function PaneRoot() {
   const conn = connScope()
   const fBot = useValue($fBot)
@@ -961,6 +1454,12 @@ function PaneRoot() {
   const showWorkers = useValue($showWorkers)
   const selected = useValue($selected)
   const expanded = useValue($expanded)
+  const pending = useValue($pending) // A2/A3 confirm state (A1 polish: a selection clears it)
+  const supersededMap = useValue($superseded) // A2 rail 3 bookkeeping (persisted)
+  // Action-shape absence per (gateway, verb), cached this pane session: the
+  // affordances degrade before any click once this gateway refused them.
+  const rotateAbsent = isVerbAbsent(conn, 'session.list.title') || isVerbAbsent(conn, 'session.create.titled')
+  const archiveAbsent = isVerbAbsent(conn, 'session.archive')
   const nowMs = Date.now()
 
   // Feeds. R1/R2/R3 at the roster cadence (5 s); stored/tree/roster on
@@ -980,7 +1479,8 @@ function PaneRoot() {
     stored: storedQ.data,
     projectStored: asArray(treeQ.data),
     roster: rosterQ.data,
-    subRoster: subRosterQ.data
+    subRoster: subRosterQ.data,
+    superseded: supersededMap
   })
 
   /* Selection default (P2-6): SDK focused atom wins, then the R2 `current`
@@ -1113,6 +1613,33 @@ function PaneRoot() {
     haptic('tap')
     $selected.set(row.id)
     saveStorage('selectedSessionId', row.id)
+    // A1 polish: selection hygiene — a stale/in-context confirm never
+    // survives a focus change.
+    if ($pending.get()) $pending.set(null)
+  }
+  const onRotate = row => {
+    // Rail 2: the confirm opens here; RPCs fire ONLY from its onConfirm.
+    haptic('tap')
+    const profile = row.profileName || row.botProfile || row.id
+    $pending.set({
+      kind: 'rotate',
+      id: row.id,
+      currentGenId: row.tipId || row.id, // tip-first (P1-4)
+      title: row.subtitle || CANONICAL_TITLE_FALLBACK, // the lane's canonical title
+      profile,
+      botLabel: row.botProfile || profile,
+      idempotencyKey: `bsm-a2:${profile}:${row.tipId || row.id}:${Date.now().toString(36)}`
+    })
+  }
+  const onArchive = row => {
+    haptic('tap')
+    $pending.set({
+      kind: 'archive',
+      id: String(row.id), // session.archive resolves live runtime first, else stored id / key / title
+      title: row.title || row.id,
+      profile: row.kind === 'bot' ? (row.profileName || row.botProfile || null) : null,
+      archived: row.archived ? false : true
+    })
   }
   const onToggleChildren = id => {
     const next = Object.assign({}, $expanded.get() || {})
@@ -1127,9 +1654,13 @@ function PaneRoot() {
 
   return jsxs('div', { className: 'bsm-pane', children: [
     jsx('style', { children: CSS }),
+    jsx(ActionDialogHost, { pending }), // A2/A3 confirm dialog element (renders before any action fires)
     jsx(RosterHint, { roster: built.profiles }),
     jsxs('div', { className: 'bsm-widgetWrap', children: [
-      infoQ.error ? jsxs('div', { className: 'bsm-widgetNote', children: [
+      infoQ.error && infoUnavailableChipWanted(fields) ? jsxs('div', { className: 'bsm-widgetNote', children: [
+        // §5 info-chip polish: rendered ONLY when every widget source (infoQ +
+        // picker/projRow + Roster) delivered an empty field — filled fallbacks
+        // keep this chip away and the unavailable fields quietly at `—`.
         'session.info unavailable — ',
         jsx('button', { type: 'button', className: 'bsm-retry', onClick: () => infoQ.refetch(), children: 'retry' })
       ] }) : null,
@@ -1176,6 +1707,11 @@ function PaneRoot() {
                     row: r,
                     selected: effectiveSelected === r.id,
                     onSelect,
+                    chipOpen: Boolean((expanded || {})[r.id]),
+                    onRotate,
+                    onArchive,
+                    rotateAbsent,
+                    archiveAbsent,
                     subRoster: built.childCounts,
                     onToggleChildren
                   }, `${ID}-b-${r.id}`))
@@ -1198,7 +1734,11 @@ function PaneRoot() {
                   built,
                   expanded,
                   onToggleChildren,
-                  onSelect
+                  onSelect,
+                  onRotate,
+                  onArchive,
+                  rotateAbsent,
+                  archiveAbsent
                 }, `${ID}-t-${r.id}`))
               : jsx('div', { className: 'bsm-hint', children: (fBot.length || fSource || fProject) ? 'nothing matches the filters' : 'no open topic sessions' }),
             topicFiltered.filter(r => r.archived).length
@@ -1208,6 +1748,10 @@ function PaneRoot() {
                     row: r,
                     selected: effectiveSelected === r.id,
                     onSelect,
+                    onRotate,
+                    onArchive,
+                    rotateAbsent,
+                    archiveAbsent,
                     subRoster: built.childCounts,
                     onToggleChildren
                   }, `${ID}-ta-${r.id}`))
@@ -1224,6 +1768,10 @@ function PaneRoot() {
                       row: r,
                       selected: effectiveSelected === r.id,
                       onSelect,
+                      onRotate,
+                      onArchive,
+                      rotateAbsent,
+                      archiveAbsent,
                       subRoster: built.childCounts,
                       onToggleChildren
                     }, `${ID}-w-${r.id}`))
@@ -1236,14 +1784,18 @@ function PaneRoot() {
 }
 
 /** Topic rows with expandable live children (R6; live parents only, P2-3). */
-function ChildrenWrap({ row, effectiveSelected, built, expanded, onToggleChildren, onSelect }) {
+function ChildrenWrap({ row, effectiveSelected, built, expanded, onToggleChildren, onSelect, onRotate, onArchive, rotateAbsent, archiveAbsent }) {
   const open = Boolean((expanded || {})[row.id]) && row.childCount > 0
   return jsxs('div', { children: [
     jsx(SessionRowView, {
       row,
       selected: effectiveSelected === row.id,
       onSelect,
-      onOpen: true,
+      chipOpen: open,
+      onRotate,
+      onArchive,
+      rotateAbsent,
+      archiveAbsent,
       subRoster: built.childCounts,
       onToggleChildren
     }),
@@ -1283,27 +1835,69 @@ function RoomRowView({ room, onSelect }) {
   })
   const state = (q.data && q.data.driver_status) || null
   const badge = state ? deriveBadge({ driverStatus: state }) : null
-  const members = asArray(room.members)
-  const memberLabels = members.map(m => m.display_name || m.profile || m.handle).filter(Boolean)
   return jsxs('div', {
     className: cn('bsm-row bsm-roomRow'),
     role: 'button',
     tabIndex: 0,
     title: 'click selects · room links are always — (D-06)',
-    onClick: () => onSelect({ id: room.room_id, kind: 'room', title: room.name, createdAt: room.created_at, updatedAt: room.updated_at, members, driverStatus: state }),
+    onClick: () => onSelect({ id: room.room_id, kind: 'room', title: room.name, createdAt: room.created_at, updatedAt: room.updated_at, members: asArray(room.members), driverStatus: state }),
     onKeyDown: () => {},
     children: [
       jsx('i', { className: 'bsm-projDot bsm-projDot-none' }),
       jsxs('div', { className: 'bsm-rowMain', children: [
         jsx('div', { className: 'bsm-rowTop', children: jsx('span', { className: 'bsm-rowTitle', title: room.name, children: room.name || room.room_id }) }),
         jsxs('div', { className: 'bsm-rowSub', children: [
-          jsx('span', { title: memberLabels.join(', '), children: memberLabels.length ? `${memberLabels.length} member${memberLabels.length === 1 ? '' : 's'}` : 'no members' }),
+          jsx(RoomMembershipA4, { room, driverState: state }),
           room.latest_seq != null ? jsx('span', { children: `seq ${room.latest_seq}` }) : null
         ] })
       ] }),
       jsx(BadgeFor, { badge, blocked: Boolean(state && state.blocked) })
     ]
   }, `${ID}-rr-${room.room_id}`)
+}
+
+/** A4 — invite/remove affordances per member row of the room roster. The
+ * member-update method does not exist on today's gateway (D-08), so EVERY
+ * affordance renders DISABLED with the verbatim reason + the specific
+ * blocking driver_status detail (the FROZEN disabled-state summary); the
+ * `groups.capabilities.methods` detect is consulted per connection — a
+ * future advertised method is named honestly and still not fired. */
+function RoomMembershipA4({ room, driverState }) {
+  const conn = connScope()
+  const capsQ = useQuery({
+    queryKey: [ID, 'g-caps', conn],
+    queryFn: fetchGroupCapabilities,
+    refetchInterval: false,
+    staleTime: 60000,
+    retry: 1
+  })
+  const methods = capsQ.data && capsQ.data.methods != null ? capsQ.data.methods : null
+  const reason = memberChangeReason({ methods, driverStatus: driverState }) +
+    (capsQ.data && capsQ.data.unavailable ? ' · groups.capabilities not answered (feature-detect degraded)' : '')
+  const members = asArray(room.members)
+  const memberButtons = members.slice(0, 6).map((m, i) => {
+    const label = typeof m === 'string' ? m : String((m && (m.display_name || m.profile || m.handle)) || m.member_id || '?')
+    return jsx('button', {
+      type: 'button',
+      className: 'bsm-act bsm-act-dim',
+      disabled: true, // A4 contract: never wired while no member-update method exists
+      title: `remove ${label} — ${reason}`,
+      onClick: ev => ev.stopPropagation(), // disabled: never fires
+      children: `✕ ${label}`
+    }, `${ID}-rm-${room.room_id}-${i}`)
+  })
+  return jsxs('span', { className: 'bsm-roomA4', children: [
+    memberButtons.length ? memberButtons : null,
+    members.length > 6 ? jsx('span', { className: 'bsm-dim', title: 'further members carry the same disabled invite/remove affordances', children: `+${members.length - 6}` }) : null,
+    jsx('button', {
+      type: 'button',
+      className: 'bsm-act bsm-act-dim',
+      disabled: true, // A4 contract (see above)
+      title: `invite a bot into this room — ${reason}`,
+      onClick: ev => ev.stopPropagation(),
+      children: '+ invite'
+    }, `${ID}-ri-${room.room_id}`)
+  ] })
 }
 
 /* ── Status-bar chip (room/bot running count; design §1) ──────────────────── */
@@ -1354,6 +1948,8 @@ export default {
         $showWorkers.set(Boolean(ctx.storage.get('show_workers_group', false)))
         const sel = ctx.storage.get('selectedSessionId', null)
         if (sel) $selected.set(String(sel))
+        const sup = ctx.storage.get('superseded', {})
+        if (sup && typeof sup === 'object' && !Array.isArray(sup)) $superseded.set(sup)
       } catch { /* older hosts without this door keep defaults */ }
     }
     seed()
@@ -1402,6 +1998,7 @@ export default {
     host.onEvent('groups.changed', () => {
       queryClient.invalidateQueries({ queryKey: [ID, 'rooms'] })
       queryClient.invalidateQueries({ queryKey: [ID, 'room'] })
+      queryClient.invalidateQueries({ queryKey: [ID, 'g-caps'] }) // A4 detect rides the same cadence
     })
   }
 }
@@ -1415,7 +2012,16 @@ export const __test = {
   locationMatchesProject,
   collectTreeRows,
   isAbsentError,
-  projectRowFor
+  projectRowFor,
+  /* Phase 2 (§5). */
+  isMidTurnStatus,
+  rotateGuard,
+  archiveGuard,
+  memberChangeReason,
+  classifyCreateReply,
+  addSuperseded,
+  supersededIdSet,
+  infoUnavailableChipWanted
 }
 
 /* Scoped pane styles — theme variables only (never hardcoded colors). */
@@ -1481,5 +2087,15 @@ const CSS = `
 .bsm-chipStatus { display: inline-flex; align-items: center; gap: 5px; font: inherit; font-size: 11px; background: transparent; border: 0; color: var(--ui-text-tertiary); cursor: pointer; padding: 0 4px; }
 .bsm-retry { font: inherit; font-size: 10px; background: transparent; border: 1px solid var(--ui-stroke-secondary); color: var(--ui-text-secondary); border-radius: 6px; padding: 1px 8px; cursor: pointer; }
 .bsm-retry:hover { color: var(--ui-accent); border-color: color-mix(in oklch, var(--ui-accent) 50%, var(--ui-stroke-secondary)); }
+/* Phase-2 action affordances + A4 member chips. */
+.bsm-acts { display: inline-flex; flex: 0 0 auto; gap: 3px; align-items: center; }
+.bsm-act { font: inherit; font-size: 10px; padding: 1px 7px; border-radius: 99px; border: 1px solid var(--ui-stroke-secondary); background: transparent; color: var(--ui-text-secondary); cursor: pointer; }
+.bsm-act:hover:not(:disabled) { color: var(--ui-accent); border-color: color-mix(in oklch, var(--ui-accent) 50%, var(--ui-stroke-secondary)); }
+.bsm-act:disabled { cursor: not-allowed; opacity: .55; color: var(--ui-text-quaternary); }
+.bsm-act-dim { font-size: 9px; padding: 0 6px; color: var(--ui-text-quaternary); }
+.bsm-roomA4 { display: inline-flex; flex-wrap: wrap; gap: 3px; align-items: center; min-width: 0; }
+/* A2/A3 confirm dialog detail rows (scoped to the pane's dialog markup). */
+.bsm-dialogRow { display: flex; gap: 6px; font-size: 12px; align-items: baseline; margin: 2px 0; }
+.bsm-dialogNote { font-size: 11px; color: var(--ui-text-tertiary); margin: 6px 0; white-space: pre-wrap; }
 .bsm-idle { font-size: 11px; color: var(--ui-text-tertiary); }
 `

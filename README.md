@@ -29,6 +29,50 @@ FROZEN design `docs/design/design.md` v1.1 (spec sources: `PROJECT.md`,
   (blocked rooms get their own error chip); filter by Bot / Quelle / Projekt,
   sort by last activity (default) or start.
 
+## Phase 2 features (actions, per design §5 FROZEN)
+
+- **A2 — Neue Session je Bot (lane rotation, the `/new` mechanic)** — a
+  `⏭ New session` button on every CURRENT Bot-Chat row. Disabled with the
+  verbatim reason while the chat is mid-turn / waiting (`working | starting |
+  waiting`, served status subset). The confirm dialog names the current
+  generation id + the new title; only its confirm runs the mint flow:
+  fail-closed title probe (`session.list { title, include_hidden }`, the
+  gateway's own title-identity resolver) → `session.create { title, hidden,
+  parent_session_id, idempotency_key }` with the `profile` param routing
+  host-scoped through the bot's authority (one warm-up retry, P2-5). On
+  success the new generation opens and the old one stays rendered in
+  Bot-Chats marked **superseded** (never archived by this action). When the
+  gateway resolves the titled create to the current chat (a live lane head
+  still holds the title), the rotation refuses honestly — nothing minted,
+  nothing archived.
+- **A3 — Archivierung** — an `Archive`/`Unarchive` button on topic and
+  worker rows (`session.archive { session_id, archived, profile? }`,
+  lineage-wide soft-hide). Bot-Chat-lane rows keep the affordance DISABLED
+  with the verbatim reason — **rotation instead of archive**: archiving is
+  lineage-wide and would retire the lane's canonical title and un-hide the
+  lineage (P1-3). Topic dialogs document the un-hide side effect; mid-turn
+  rows are disabled; already-archived rows (R4′ flag) show Unarchive;
+  un-archive stays available; cold stored rows are legal targets.
+- **A1 polish** — click = widget focus (persisted, stale-selection cleanup);
+  double-click / Enter opens via the tip-first id (P1-4); a selection
+  change closes any open confirm dialog (selection hygiene).
+- **A4 — Rooms invite/remove — disabled with reason (D-08)** — every room
+  member row carries disabled `✕ <member>` affordances plus a disabled
+  `+ invite`, with the exact FROZEN reason and the room's active/retryable
+  work detail (`groups.capabilities.methods` feature-detect; no member-update
+  RPC exists today — a future advertised method is named honestly, never
+  fired until its params are re-verified).
+- **Info-chip degradation** — the "session.info unavailable" chip only
+  renders when ALL widget sources (infoQ + picker/projRow + Roster)
+  delivered empty fields; with any filled fallback field it stays quiet and
+  the unavailable fields render `—` (design §5).
+
+Gates (all green per run): `node --check`, the esbuild parse gate,
+symbol-audits per touched family, `node tools/bsm-offline-test.mjs` (76
+checks, seconds-based NOW), and the extended real-React render smoke
+`node tools/render-smoke.mjs` (pane + A2/A3 dialog flows without firing any
+action + A4 disabled state + superseded old generation).
+
 ## Deploy (Repo → Commit → Deploy)
 
 ```bash

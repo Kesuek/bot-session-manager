@@ -35,4 +35,4 @@
 
 - Read-only zuerst; **kein Restart** von serve/gateway/Desktop aus dem Projekt heraus.
 - Keine Core-Änderungen (`~/.hermes/hermes-agent/`) — alles plugin-seitig.
-- Repo-Regel: `~/projects/bot-session-manager/` → Commit → Deploy in `~/.hermes/desktop-plugins/` (Kanban-Board: `bot-session-manager`).
+- Repo-Regel: `~/projects/bot-session-manager/` → Commit → Deploy; **Distribution Desktop-Hälfte:** privates GitHub `Kesuek/bot-session-manager` (main `735719d`, sha256-identisch zum Deploy `0e3bf067…` Phase 2, `276d9db`/`44d4db1b…` Phase 1) → Install/Update auf dem MiniPC via **Plugins-Seite → Install from Git / Update auf Revision (Desktop-Target)** — die Desktop-App läuft auf dem MiniPC, nicht auf dem Gateway-Host (Remote-Fall: zwei Maschinen, zwei Hälften; Backend-Hälfte entfällt — kein plugin.yaml/Backend, P1-5).

@@ -1026,9 +1026,9 @@ function PaneRoot() {
 
   /* R5 — once per selection, never in a loop (§4 rule 1). */
   const infoQ = useQuery({
-    queryKey: infoKey(String(selRow || '')),
-    queryFn: () => fetchSessionInfo(selRow),
-    enabled: Boolean(selRow),
+    queryKey: infoKey(selId),
+    queryFn: () => fetchSessionInfo(selId),
+    enabled: Boolean(selId),
     refetchInterval: false,
     staleTime: 10000,
     retry: 1
